@@ -241,7 +241,73 @@ function reason(text, me, asQuestion) {
     text2 = "Hmm… je ne suis pas sûre. Les gens ne sont pas d'accord entre eux, il me faudrait plus d'avis.";
   }
   if (P + C > 0) steps.push(P + C < 2 ? "C'est encore peu d'avis, donc je reste prudente." : "En tout, j'ai " + Math.round(P * 10) / 10 + " avis pour et " + Math.round(C * 10) / 10 + " contre.");
-  return { ok: true, kind: asQuestion ? "question" : "affirmation", verdict, prob: Math.round(prob * 100), text: text2, steps };
+  const ask = curious(text, me, t, verdict);
+  return { ok: true, kind: asQuestion ? "question" : "affirmation", verdict, prob: Math.round(prob * 100), text: text2, steps, ask };
+}
+
+// ---------------------------------------------------------------- curiosite : elle pose des questions
+const PAIRS = [["est", "sont"], ["a", "ont"], ["peut", "peuvent"], ["mange", "mangent"], ["vit", "vivent"], ["fait", "font"], ["aime", "aiment"], ["boit", "boivent"], ["vole", "volent"], ["nage", "nagent"], ["pond", "pondent"]];
+function conj(v, plural) { const n = norm(v); const p = PAIRS.find((x) => x.includes(n)); return p ? p[plural ? 1 : 0] : v; }
+function split(text) {
+  const raw = String(text).trim().replace(/[.!?…]+$/, "").split(/\s+/);
+  const i = raw.findIndex((w, k) => k > 0 && VERBS[norm(w)]);
+  if (i < 0 || i === raw.length - 1) return null;
+  return { subj: raw.slice(0, i).join(" "), verb: raw[i], obj: raw.slice(i + 1).join(" ") };
+}
+const PL = ["les", "des", "ces", "mes", "tes", "ses", "nos", "vos", "leurs"];
+function plural(subj) { const w = words(subj); return PL.includes(w[0]) || (w.length > 1 && /[sx]$/.test(w[w.length - 1])); }
+const ART = /^(le|la|les|l'|un|une|des|du|ce|cet|cette|ces|mon|ma|mes|ton|ta|tes|son|sa|ses)\b/i;
+function low(subj) { return ART.test(subj) ? subj[0].toLowerCase() + subj.slice(1) : subj; }
+function cap(t) { return t[0].toUpperCase() + t.slice(1); }
+const VOW = /^[aeiouyhàâéèêîïôû]/i;
+function negate(subj, verb, obj) {
+  const o = obj.replace(/^(des|du|de la|de l'|un|une)\s*/i, "").trim();
+  const art = /^(des|du|de la|de l'|un|une)\b/i.test(obj) ? (VOW.test(o) ? "d'" : "de ") : "";
+  return cap(subj) + " " + (VOW.test(verb) ? "n'" : "ne ") + verb + " pas " + art + (art ? o : obj);
+}
+function yesNo(subj, verb, obj, before, after) {
+  const pl = plural(subj), v = conj(verb, pl);
+  const claim = cap(subj) + " " + v + " " + obj;
+  const l = low(subj) + " " + v + " " + obj;
+  return { q: before + l + after, oui: claim, non: negate(subj, v, obj) };
+}
+function curious(text, me, t, verdict) {
+  if (verdict === "doute" && t.versions.length) return { q: "Alors, qui a raison ? « " + text + " » ou « " + quote(t.versions[0]) + " » ? Explique-moi !" };
+  const f = parse(text), sp = split(text);
+  if (!f || !sp || isNegative(text)) return verdict === "inconnu" ? { q: "C'est nouveau pour moi ! Tu peux m'en dire plus ?" } : null;
+  const facts = [];
+  for (const c of brain.claims) { if (!alive(c)) continue; const pc = c._p !== undefined ? c._p : (c._p = parse(c.text)); if (pc) facts.push({ c, p: pc }); }
+  const known = (sArr, v, o) => facts.some((x) => same(x.p.s, sArr) && x.p.v === v && same(x.p.o, o));
+  const subjOf = (x) => { const q = split(x.c.text); return q && q.subj; };
+  const ok = (x) => !x.c.neg && x.c.by.some((p) => p !== me) || (!x.c.neg && x.c.by.includes(me));
+  if (f.isa) {
+    // "le chien est un mammifere" + "les mammiferes ont des poils" -> "donc le chien a des poils ?"
+    for (const y of facts) {
+      if (!ok(y) || y.p.isa || !same(y.p.s, f.o) || known(f.s, y.p.v, y.p.o)) continue;
+      const yp = split(y.c.text); if (!yp) continue;
+      return yesNo(sp.subj, yp.verb, yp.obj, "Donc ", ", c'est ça ? 🤔");
+    }
+    if (!facts.some((y) => same(y.p.s, f.o))) return { q: "Je ne connais pas bien ça… C'est quoi, " + sp.obj.replace(/^(un|une|des)\s+/i, (m) => m.toLowerCase()) + " ? Qu'est-ce que ça a, qu'est-ce que ça fait ?" };
+    return null;
+  }
+  // freres : "le chat est un mammifere", "le chien est un mammifere" + "les chats ont des poils" -> "et le chien ?"
+  const cats = facts.filter((a) => ok(a) && a.p.isa && same(a.p.s, f.s)).map((a) => a.p.o);
+  for (const y of cats) for (const w of facts) {
+    if (!ok(w) || !w.p.isa || !same(w.p.o, y) || same(w.p.s, f.s) || known(w.p.s, f.v, f.o)) continue;
+    const ws = subjOf(w); if (!ws) continue;
+    if (deduce(cap(ws) + " " + conj(sp.verb, plural(ws)) + " " + sp.obj, "").pour.length) continue; // elle le sait deja par deduction
+    const r = yesNo(ws, sp.verb, sp.obj, "", "");
+    r.q = "Et " + low(ws) + " ? Est-ce qu'" + (plural(ws) ? "ils " : "il ") + conj(sp.verb, plural(ws)) + " " + sp.obj + " aussi ?";
+    return r;
+  }
+  // membres : "les mammiferes ont des poils" + "le chat est un mammifere" -> "donc le chat a des poils ?"
+  for (const w of facts) {
+    if (!ok(w) || !w.p.isa || !same(w.p.o, f.s) || known(w.p.s, f.v, f.o)) continue;
+    const ws = subjOf(w); if (!ws) continue;
+    return yesNo(ws, sp.verb, sp.obj, "Ah ! Donc ", " aussi, c'est ça ? 🤔");
+  }
+  if (!cats.length && f.s.length === 1) return { q: "Mais au fait… c'est quoi, " + low(sp.subj) + " ? Un animal, un objet, un endroit… ?" };
+  return verdict === "inconnu" ? { q: "C'est nouveau pour moi ! Tu peux m'en dire plus ?" } : null;
 }
 
 function stats() { return { ok: true, claims: brain.claims.filter(alive).length, people: brain.people.length, born: brain.born }; }
