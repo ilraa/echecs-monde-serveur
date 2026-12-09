@@ -145,6 +145,8 @@ server.on("upgrade", (req, sock) => {
   clients.add(c);
   sock.on("data", (d) => onFrames(c, d));
   const bye = () => { if (!c.closed) { c.closed = true; clients.delete(c); leave(c); } };
+  c.seen = Date.now();
+  sock.on("data", () => { c.seen = Date.now(); });
   sock.on("close", bye);
   sock.on("error", bye);
 });
@@ -161,7 +163,7 @@ const BAD = /(fuck|shit|bitch|pute|salope|connard|encul|nique|ntm|pd\b|fdp|nazi|
 const parties = new Map(); // code -> {code, members:[c], leader}
 function newCode() { let s; do { s = ""; for (let i = 0; i < 5; i++) s += "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[Math.floor(Math.random() * 32)]; } while (parties.has(s)); return s; }
 function partyUpdate(p) {
-  for (const m of p.members) wsSend(m, { t: "party", code: p.code, members: p.members.map((x) => x.name), leader: p.leader.name, me_leader: m === p.leader });
+  for (const m of p.members) wsSend(m, { t: "party", code: p.code, kind: p.kind, max: p.max, members: p.members.map((x) => x.name), leader: p.leader.name, me_leader: m === p.leader });
 }
 function leaveParty(c) {
   const p = c.party; if (!p) return;
@@ -177,6 +179,7 @@ function leaveParty(c) {
 const queue = [];
 const cqueue = [];
 const duoQueue = [];
+const soloDuo = []; // 2V2 PUBLIC : joueurs seuls, equipes faites au hasard
 const games = new Set();
 
 function handle(c, m) {
@@ -251,6 +254,7 @@ function handle(c, m) {
     case "cancel": {
       const i = queue.indexOf(c); if (i >= 0) queue.splice(i, 1);
       const j = cqueue.indexOf(c); if (j >= 0) cqueue.splice(j, 1);
+      const k = soloDuo.indexOf(c); if (k >= 0) { soloDuo.splice(k, 1); soloWaiting(); }
       if (c.party) { const qi = duoQueue.indexOf(c.party); if (qi >= 0) { duoQueue.splice(qi, 1); for (const mm of c.party.members) wsSend(mm, { t: "duo_cancel" }); } }
       break;
     }
@@ -258,7 +262,9 @@ function handle(c, m) {
       if (!c.name) return wsSend(c, { t: "need_name" });
       if (c.game) return;
       leaveParty(c);
-      const p = { code: newCode(), members: [c], leader: c };
+      // kind : "duo" (groupe pour le 2V2 public), "p1v1" ou "p2v2" (partie privee avec code)
+      const kind = ["p1v1", "p2v2"].includes(m.kind) ? m.kind : "duo";
+      const p = { code: newCode(), members: [c], leader: c, kind, max: kind === "p2v2" ? 4 : 2 };
       parties.set(p.code, p); c.party = p; partyUpdate(p); break;
     }
     case "party_join": {
@@ -266,7 +272,7 @@ function handle(c, m) {
       if (c.game) return;
       const p = parties.get(String(m.code || "").toUpperCase());
       if (!p) return wsSend(c, { t: "party_error", e: "code" });
-      if (p.members.length >= 2) return wsSend(c, { t: "party_error", e: "full" });
+      if (p.members.length >= p.max) return wsSend(c, { t: "party_error", e: "full" });
       if (p.members.includes(c)) return;
       leaveParty(c);
       p.members.push(c); c.party = p; partyUpdate(p); break;
@@ -278,6 +284,20 @@ function handle(c, m) {
       duoQueue.push(p);
       for (const mm of p.members) wsSend(mm, { t: "waiting" });
       matchDuo(); break;
+    }
+    case "party_start": {
+      // PRIVATE CHESS : le chef lance quand tout le monde est la
+      const p = c.party;
+      if (!p || p.leader !== c || p.kind === "duo" || p.members.length !== p.max || p.members.some((x) => x.game)) return;
+      const ms = p.members.slice();
+      if (p.kind === "p1v1") { if (Math.random() < 0.5) ms.reverse(); newGame([ms[0]], [ms[1]], false, true); }
+      else newGame([ms[0], ms[1]], [ms[2], ms[3]], true, true, { chat: true });
+      break;
+    }
+    case "queue_duo_solo": {
+      if (!c.name) return wsSend(c, { t: "need_name" });
+      if (c.game || soloDuo.includes(c)) return;
+      soloDuo.push(c); matchSoloDuo(); break;
     }
     case "top": sendTop(c); break;
     case "move": {
@@ -313,7 +333,7 @@ function handle(c, m) {
     case "illegal": { const g = c.game; if (!g || g.done) return; finish(g, null, "illegal"); break; }
     case "chat": {
       // seulement entre coequipiers d'un duo
-      const g = c.game; if (!g || !g.duo) return;
+      const g = c.game; if (!g || !g.duo || !g.chat) return;
       const now = Date.now(); c.chatT = c.chatT.filter((x) => now - x < 10000);
       if (c.chatT.length >= 6) return; c.chatT.push(now);
       let text = String(m.text || "").replace(/[\u0000-\u001f]/g, "").slice(0, 120).trim();
@@ -342,8 +362,10 @@ function sendDuoTurn(g) {
   }
 }
 
-function newGame(teamW, teamB, duo, casual = false) {
-  const g = { casual, scene: SCENES[Math.floor(Math.random() * SCENES.length)], teams: [teamW, teamB], duo, turn: 0, teamMoves: [0, 0], clock: [TIME, TIME], last: Date.now(), moves: [], claims: [null, null], done: false, claimTimer: null };
+function newGame(teamW, teamB, duo, casual = false, opts = {}) {
+  // chat : seulement entre amis (groupe ou partie privee), jamais avec des inconnus
+  const chat = duo && (opts.chat !== undefined ? opts.chat : true);
+  const g = { casual, chat, scene: SCENES[Math.floor(Math.random() * SCENES.length)], teams: [teamW, teamB], duo, turn: 0, teamMoves: [0, 0], clock: [TIME, TIME], last: Date.now(), moves: [], claims: [null, null], done: false, claimTimer: null };
   for (const p of allOf(g)) p.game = g;
   games.add(g);
   for (const p of allOf(g)) {
@@ -352,7 +374,7 @@ function newGame(teamW, teamB, duo, casual = false) {
     wsSend(p, {
       t: "start", mode: duo ? "duo" : (casual ? "online" : "ranked"), color: s === 0 ? "w" : "b", scene: g.scene,
       opp: { name: opp.map((x) => x.name).join(" + "), pts: (duo || casual) ? 0 : profile(opp[0]).pts, rank: (duo || casual) ? "" : tier(profile(opp[0]).pts) },
-      mate: duo ? mateOf(g, p).name : "", ...info(p), clock: g.clock,
+      mate: duo ? mateOf(g, p).name : "", chat, ...info(p), clock: g.clock,
     });
   }
   if (duo) sendDuoTurn(g);
@@ -384,6 +406,15 @@ function matchDuo() {
   }
 }
 
+function soloWaiting() { for (const x of soloDuo) wsSend(x, { t: "waiting", n: soloDuo.length, need: 4 }); }
+function matchSoloDuo() {
+  while (soloDuo.length >= 4) {
+    const four = soloDuo.splice(0, 4).sort(() => Math.random() - 0.5);
+    newGame([four[0], four[1]], [four[2], four[3]], true, true, { chat: false });
+  }
+  soloWaiting();
+}
+
 function tick(g) {
   if (g.done) return;
   const now = Date.now();
@@ -392,10 +423,19 @@ function tick(g) {
   if (g.clock[g.turn] <= 0) { g.clock[g.turn] = 0; finish(g, g.turn === 0 ? "0-1" : "1-0", "time"); }
 }
 setInterval(() => { for (const g of games) tick(g); }, 500);
+// joueurs partis sans dire au revoir (wifi coupe...) : ping toutes les 15 s, deconnecte apres 45 s de silence
+setInterval(() => {
+  const now = Date.now();
+  for (const c of clients) {
+    if (now - (c.seen || now) > 45000) { try { c.sock.destroy(); } catch (e) {} continue; }
+    try { c.sock.write(Buffer.from([0x89, 0])); } catch (e) {}
+  }
+}, 15000);
 
 function leave(c) {
   const i = queue.indexOf(c); if (i >= 0) queue.splice(i, 1);
   const j = cqueue.indexOf(c); if (j >= 0) cqueue.splice(j, 1);
+  const k = soloDuo.indexOf(c); if (k >= 0) { soloDuo.splice(k, 1); soloWaiting(); }
   leaveParty(c);
   const g = c.game;
   if (g && !g.done) {
