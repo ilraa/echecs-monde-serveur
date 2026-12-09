@@ -10,6 +10,10 @@ const http = require("http");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const ia = require("./ia.js"); // BEBE IA : l'IA que tout le monde peut eduquer
+const IA_PAGE = path.join(__dirname, "ia.html");
+const IA_FILE = process.env.IA_FILE || path.join(__dirname, "bebeia.json");
+const IA_ADMIN_KEY = process.env.IA_ADMIN_KEY || "";
 
 const PORT = process.env.PORT || 8080;
 const HOST = process.env.HOST || "0.0.0.0";
@@ -37,13 +41,24 @@ async function loadAll() {
   if (USE_DB) {
     const r = await fetch(SB_URL + "/rest/v1/joueurs?select=id,data", { headers: { apikey: SB_KEY, Authorization: "Bearer " + SB_KEY } });
     if (!r.ok) throw new Error("Supabase " + r.status + " " + (await r.text()));
-    for (const row of await r.json()) players[row.id] = row.data;
+    for (const row of await r.json()) { if (row.id === "__bebeia__") ia.load(row.data); else players[row.id] = row.data; }
   } else {
     try { players = JSON.parse(fs.readFileSync(DATA, "utf8")); } catch (e) { players = {}; }
+    try { ia.load(JSON.parse(fs.readFileSync(IA_FILE, "utf8"))); } catch (e) { ia.load(null); }
   }
   for (const id in players) indexPlayer(id);
   console.log("joueurs charges :", Object.keys(players).length, USE_DB ? "(Supabase)" : "(fichier)");
 }
+// sauvegarde du cerveau de BEBE IA (Supabase si dispo, sinon fichier)
+ia.setSaver(async (data) => {
+  if (USE_DB) {
+    try {
+      await fetch(SB_URL + "/rest/v1/joueurs", { method: "POST", headers: { apikey: SB_KEY, Authorization: "Bearer " + SB_KEY, "Content-Type": "application/json", Prefer: "resolution=merge-duplicates,return=minimal" }, body: JSON.stringify([{ id: "__bebeia__", data }]) });
+    } catch (e) { console.error("sauvegarde ia", e.message); }
+  } else {
+    fs.writeFile(IA_FILE + ".tmp", JSON.stringify(data), (err) => { if (!err) fs.rename(IA_FILE + ".tmp", IA_FILE, () => {}); });
+  }
+});
 const dirty = new Set();
 let saveTimer = null;
 function save(id) {
@@ -131,7 +146,51 @@ function onFrames(c, chunk) {
     }
   }
 }
+function sendJson(res, code, obj) { res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }); res.end(JSON.stringify(obj)); }
+function clientIp(req) { return String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "?").split(",")[0].trim(); }
+function readBody(req, cb) {
+  let body = ""; let big = false;
+  req.on("data", (d) => { body += d; if (body.length > 4000) { big = true; req.destroy(); } });
+  req.on("end", () => { if (big) return; let j = null; try { j = JSON.parse(body || "{}"); } catch (e) {} cb(j && typeof j === "object" ? j : {}); });
+}
+// BEBE IA : le site et ses actions
+function iaRoute(req, res) {
+  const url = new URL(req.url, "http://x");
+  const ip = clientIp(req);
+  if (req.method === "GET" && (url.pathname === "/ia" || url.pathname === "/ia/")) {
+    fs.readFile(IA_PAGE, (err, buf) => {
+      if (err) { res.writeHead(500); return res.end("page introuvable"); }
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer" });
+      res.end(buf);
+    });
+    return true;
+  }
+  if (req.method === "GET" && url.pathname === "/ia/stats") { sendJson(res, 200, ia.stats()); return true; }
+  if (req.method === "GET" && url.pathname === "/ia/mod") {
+    fs.readFile(path.join(__dirname, "ia_mod.html"), (err, buf) => { res.writeHead(err ? 500 : 200, { "Content-Type": "text/html; charset=utf-8", "X-Robots-Tag": "noindex" }); res.end(err ? "" : buf); });
+    return true;
+  }
+  if (req.method === "POST" && url.pathname === "/ia/msg") {
+    readBody(req, (b) => {
+      if (ia.limited(ip, "msg", 200)) return sendJson(res, 429, { ok: false, e: "trop" });
+      sendJson(res, 200, ia.message(b.text, ip));
+    });
+    return true;
+  }
+  // moderation : seulement avec la cle secrete (variable IA_ADMIN_KEY sur Render)
+  if (url.pathname.startsWith("/ia/admin")) {
+    const key = req.headers["x-admin-key"] || "";
+    const okKey = IA_ADMIN_KEY && key.length === IA_ADMIN_KEY.length && crypto.timingSafeEqual(Buffer.from(key), Buffer.from(IA_ADMIN_KEY));
+    if (ia.limited(ip, "admin", 200)) { sendJson(res, 429, { ok: false }); return true; }
+    if (!okKey) { sendJson(res, 403, { ok: false, e: "cle" }); return true; }
+    if (req.method === "GET") { sendJson(res, 200, { ok: true, list: ia.adminList() }); return true; }
+    readBody(req, (b) => sendJson(res, 200, ia.adminHide(b.id, b.hide)));
+    return true;
+  }
+  return false;
+}
 const server = http.createServer((req, res) => {
+  if (req.url.startsWith("/ia") && iaRoute(req, res)) return;
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Access-Control-Allow-Origin": "*" });
   res.end("ECHECS MONDE - serveur OK - " + online() + " joueurs en ligne\n");
 });
