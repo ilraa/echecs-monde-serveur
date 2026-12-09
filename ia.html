@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BÉBÉ IA</title>
+<meta name="description" content="Une IA qui ne sait rien du monde. Apprends-lui quelque chose : elle réfléchit si c'est vrai ou faux grâce à ce que les autres lui ont dit.">
+<style>
+  :root { --ink: #1f1f23; --sub: #6e6e78; --line: #ececf0; --soft: #f4f4f6; --green: #15924f; --red: #d23b33; --amber: #b7791f; --blue: #2f6fec; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; background: #fff; color: var(--ink); font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 17px; display: flex; flex-direction: column; }
+  header { border-bottom: 1px solid var(--line); padding: 12px 16px; text-align: center; }
+  header h1 { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: .2px; }
+  header p { margin: 2px 0 0; font-size: 13px; color: var(--sub); }
+  #log { flex: 1; overflow-y: auto; }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 22px 16px 10px; display: flex; flex-direction: column; gap: 22px; }
+  .you { align-self: flex-end; max-width: 80%; background: var(--soft); border-radius: 20px; padding: 10px 16px; line-height: 1.45; white-space: pre-wrap; word-wrap: break-word; }
+  .ai { align-self: stretch; line-height: 1.55; }
+  .ai .name { font-size: 13px; font-weight: 700; color: var(--sub); margin-bottom: 4px; }
+  .verdict { display: inline-flex; align-items: center; gap: 8px; font-weight: 700; padding: 3px 12px; border-radius: 999px; font-size: 15px; margin-bottom: 6px; }
+  .verdict.vrai { background: #e6f6ed; color: var(--green); }
+  .verdict.faux { background: #fdecea; color: var(--red); }
+  .verdict.doute { background: #fdf4e3; color: var(--amber); }
+  .verdict.inconnu, .verdict.question { background: #eef3fe; color: var(--blue); }
+  .meter { width: 70px; height: 6px; background: rgba(0,0,0,.08); border-radius: 99px; overflow: hidden; }
+  .meter i { display: block; height: 100%; background: currentColor; }
+  .why { margin: 6px 0 0; padding-left: 14px; border-left: 3px solid var(--line); color: var(--sub); font-size: 15px; }
+  .why div { margin: 2px 0; }
+  .thinking { color: var(--sub); font-style: italic; display: flex; align-items: center; gap: 8px; }
+  .dots { display: inline-flex; gap: 4px; } .dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--sub); animation: d 1s infinite; } .dots i:nth-child(2) { animation-delay: .15s; } .dots i:nth-child(3) { animation-delay: .3s; }
+  @keyframes d { 50% { opacity: .2; } }
+  .empty { text-align: center; color: var(--sub); margin-top: 12vh; }
+  .empty h2 { color: var(--ink); font-size: 28px; margin: 0 0 8px; }
+  .chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 18px; }
+  .chips button { font: inherit; font-size: 14px; background: #fff; border: 1px solid var(--line); border-radius: 999px; padding: 6px 14px; cursor: pointer; color: var(--ink); }
+  .chips button:hover { background: var(--soft); }
+  footer { padding: 10px 16px 16px; }
+  form { max-width: 760px; margin: 0 auto; display: flex; gap: 8px; align-items: flex-end; border: 1px solid #dcdce2; border-radius: 26px; padding: 8px 8px 8px 18px; box-shadow: 0 2px 10px rgba(0,0,0,.05); }
+  textarea { flex: 1; border: 0; outline: 0; resize: none; font: inherit; line-height: 1.4; max-height: 160px; padding: 7px 0; background: transparent; color: var(--ink); }
+  form button { width: 40px; height: 40px; border-radius: 50%; border: 0; background: var(--ink); color: #fff; font-size: 18px; cursor: pointer; flex: none; }
+  form button:disabled { background: #c8c8cf; cursor: default; }
+  .hint { max-width: 760px; margin: 6px auto 0; text-align: center; font-size: 12px; color: var(--sub); }
+</style>
+</head>
+<body>
+<header>
+  <h1>BÉBÉ IA</h1>
+  <p id="stats">Elle ne sait rien du monde… apprends-lui quelque chose.</p>
+</header>
+<div id="log"><div class="wrap" id="wrap">
+  <div class="empty" id="empty">
+    <h2>Apprends quelque chose à cette IA</h2>
+    <div>Elle réfléchit si c'est vrai ou faux grâce à ce que les autres personnes lui ont dit.</div>
+    <div class="chips" id="chips"></div>
+  </div>
+</div></div>
+<footer>
+  <form id="f">
+    <textarea id="t" rows="1" maxlength="220" placeholder="Apprends quelque chose à cette IA…"></textarea>
+    <button id="send" aria-label="Envoyer">↑</button>
+  </form>
+  <div class="hint">Écris une phrase pour lui apprendre, ou une question pour l'interroger. Pas d'infos perso, pas de liens, pas de gros mots.</div>
+</footer>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const ERR = { gros_mot: "Oups, pas de gros mots.", lien: "Pas de liens ni d'adresses e-mail.", numero: "Pas de numéros : c'est pour te protéger.", vide: "Écris quelque chose !", trop: "Doucement ! Réessaie dans un moment." };
+  const LABEL = { vrai: "VRAI", faux: "FAUX", doute: "PAS SÛRE", inconnu: "NOUVEAU POUR MOI", question: "D'APRÈS LES GENS" };
+  let busy = false;
+
+  function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
+  function scroll() { $("log").scrollTop = $("log").scrollHeight; }
+
+  function aiBlock(r) {
+    const b = el("div", "ai");
+    b.appendChild(el("div", "name", "BÉBÉ IA"));
+    if (!r.ok) { b.appendChild(el("div", "", ERR[r.e] || "Le serveur se réveille… réessaie dans quelques secondes.")); return b; }
+    const tag = r.kind === "affirmation" ? r.verdict : (r.kind === "question" && r.know ? "question" : null);
+    if (tag) {
+      const v = el("div", "verdict " + tag, LABEL[tag]);
+      if (r.prob !== undefined && tag !== "inconnu") { const m = el("span", "meter"); const i = el("i"); i.style.width = r.prob + "%"; m.appendChild(i); v.append(m, el("span", "", r.prob + " %")); }
+      b.appendChild(v);
+    }
+    b.appendChild(el("div", "", r.text));
+    if (r.lines && r.lines.length) { const w = el("div", "why"); for (const l of r.lines) w.appendChild(el("div", "", l)); b.appendChild(w); }
+    return b;
+  }
+
+  async function send(text) {
+    if (busy || !text.trim()) return;
+    busy = true; $("send").disabled = true;
+    if ($("empty")) $("empty").remove();
+    $("wrap").appendChild(el("div", "you", text));
+    const th = el("div", "ai");
+    th.appendChild(el("div", "name", "BÉBÉ IA"));
+    const tt = el("div", "thinking"); const d = el("span", "dots"); d.append(el("i"), el("i"), el("i"));
+    tt.append(d, el("span", "", "Je réfléchis… je regarde ce que les autres m'ont dit"));
+    th.appendChild(tt); $("wrap").appendChild(th); scroll();
+    let r;
+    try { const res = await fetch("/ia/msg", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) }); r = await res.json(); }
+    catch (e) { r = { ok: false, e: "reseau" }; }
+    await new Promise((ok) => setTimeout(ok, 700 + Math.random() * 700));
+    th.replaceWith(aiBlock(r)); scroll();
+    busy = false; $("send").disabled = false; $("t").focus();
+    loadStats();
+  }
+
+  $("f").onsubmit = (e) => { e.preventDefault(); const v = $("t").value; $("t").value = ""; grow(); send(v); };
+  $("t").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("f").requestSubmit(); } };
+  function grow() { $("t").style.height = "auto"; $("t").style.height = Math.min(160, $("t").scrollHeight) + "px"; }
+  $("t").oninput = grow;
+
+  for (const s of ["La Lune tourne autour de la Terre", "Les chats ont quatre pattes", "La capitale du Japon est Tokyo", "C'est quoi la capitale de la France ?"]) {
+    const c = el("button", "", s); c.type = "button"; c.onclick = () => send(s); $("chips").appendChild(c);
+  }
+
+  async function loadStats() {
+    try { const s = await (await fetch("/ia/stats")).json(); if (s.ok) $("stats").textContent = s.claims + " chose" + (s.claims > 1 ? "s" : "") + " apprise" + (s.claims > 1 ? "s" : "") + " par " + s.people + " personne" + (s.people > 1 ? "s" : ""); } catch (e) {}
+  }
+  loadStats();
+  $("t").focus();
+})();
+</script>
+</body>
+</html>
