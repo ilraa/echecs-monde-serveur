@@ -88,7 +88,7 @@ function tooMany(c) {
 function signIn(c, id, tk) {
   c.uid = id;
   c.name = players[id].name;
-  wsSend(c, { t: "auth", ok: true, token: tk, name: c.name, ...info(c), avatar: players[id].avatar || 0, color: players[id].color === undefined ? 2 : players[id].color, country: players[id].country || "--" });
+  wsSend(c, { t: "auth", ok: true, token: tk, name: c.name, ...info(c), avatar: players[id].avatar || 0, color: players[id].color === undefined ? 2 : players[id].color, country: players[id].country || "--", prog: players[id].prog || null });
 }
 function profile(c) {
   const p = players[c.uid];
@@ -163,7 +163,7 @@ const BAD = /(fuck|shit|bitch|pute|salope|connard|encul|nique|ntm|pd\b|fdp|nazi|
 const parties = new Map(); // code -> {code, members:[c], leader}
 function newCode() { let s; do { s = ""; for (let i = 0; i < 5; i++) s += "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[Math.floor(Math.random() * 32)]; } while (parties.has(s)); return s; }
 function partyUpdate(p) {
-  for (const m of p.members) wsSend(m, { t: "party", code: p.code, kind: p.kind, max: p.max, members: p.members.map((x) => x.name), leader: p.leader.name, me_leader: m === p.leader });
+  for (const m of p.members) wsSend(m, { t: "party", code: p.code, kind: p.kind, max: p.max, time: p.time, color: p.color, scene: p.scene, members: p.members.map((x) => x.name), leader: p.leader.name, me_leader: m === p.leader });
 }
 function leaveParty(c) {
   const p = c.party; if (!p) return;
@@ -200,7 +200,44 @@ function handle(c, m) {
         c.name = cleanName(m.name) && !BAD.test(m.name) ? cleanName(m.name) : "";
         c.guest = c.guest || crypto.randomBytes(8).toString("hex");
       }
-      wsSend(c, { t: "welcome", logged: !!c.uid, name: c.name, ...info(c), online: online() });
+      wsSend(c, { t: "welcome", logged: !!c.uid, name: c.name, ...info(c), online: online(), prog: c.uid ? (players[c.uid].prog || null) : null });
+      break;
+    }
+    case "prog_set": {
+      // la progression du joueur (World Tour, Elo, niveau...) suit son compte sur tous ses PC
+      if (!c.uid || !m.prog || typeof m.prog !== "object" || Array.isArray(m.prog)) return;
+      const txt = JSON.stringify(m.prog);
+      if (txt.length > 4000) return;
+      players[c.uid].prog = JSON.parse(txt);
+      save(c.uid);
+      break;
+    }
+    case "qchat": {
+      // chat rapide : messages tout faits, pour toutes les parties en ligne
+      const g = c.game; if (!g) return;
+      const id = m.id | 0; if (id < 0 || id > 7) return;
+      const now = Date.now(); c.chatT = c.chatT.filter((x) => now - x < 10000);
+      if (c.chatT.length >= 6) return; c.chatT.push(now);
+      for (const p of allOf(g)) wsSend(p, { t: "qchat", from: c.name, id });
+      break;
+    }
+    case "party_set": {
+      // PRIVATE CHESS : le chef regle la partie (temps, sa couleur, decor)
+      const p = c.party; if (!p || p.leader !== c || p.kind === "duo") return;
+      if ([0, 180, 300, 600, 900].includes(m.time)) p.time = m.time;
+      if (["random", "w", "b"].includes(m.color)) p.color = m.color;
+      if (m.scene === "random" || SCENES.includes(m.scene)) p.scene = m.scene;
+      partyUpdate(p); break;
+    }
+    case "party_chat": {
+      // chat du salon prive : seulement entre les amis du salon
+      const p = c.party; if (!p || p.kind === "duo") return;
+      const now = Date.now(); c.chatT = c.chatT.filter((x) => now - x < 10000);
+      if (c.chatT.length >= 6) return; c.chatT.push(now);
+      let text = String(m.text || "").replace(/[\u0000-\u001f]/g, "").slice(0, 120).trim();
+      if (!text) return;
+      if (BAD.test(text)) text = "***";
+      for (const x of p.members) wsSend(x, { t: "party_chat", from: c.name, text });
       break;
     }
     case "register": {
@@ -264,7 +301,7 @@ function handle(c, m) {
       leaveParty(c);
       // kind : "duo" (groupe pour le 2V2 public), "p1v1" ou "p2v2" (partie privee avec code)
       const kind = ["p1v1", "p2v2"].includes(m.kind) ? m.kind : "duo";
-      const p = { code: newCode(), members: [c], leader: c, kind, max: kind === "p2v2" ? 4 : 2 };
+      const p = { code: newCode(), members: [c], leader: c, kind, max: kind === "p2v2" ? 4 : 2, time: 600, color: "random", scene: "random" };
       parties.set(p.code, p); c.party = p; partyUpdate(p); break;
     }
     case "party_join": {
@@ -290,8 +327,12 @@ function handle(c, m) {
       const p = c.party;
       if (!p || p.leader !== c || p.kind === "duo" || p.members.length !== p.max || p.members.some((x) => x.game)) return;
       const ms = p.members.slice();
-      if (p.kind === "p1v1") { if (Math.random() < 0.5) ms.reverse(); newGame([ms[0]], [ms[1]], false, true); }
-      else newGame([ms[0], ms[1]], [ms[2], ms[3]], true, true, { chat: true });
+      const opts = { chat: true, priv: true, time: p.time, scene: p.scene === "random" ? null : p.scene };
+      // ms[0] = le chef : il prend la couleur choisie
+      const leaderWhite = p.color === "w" || (p.color === "random" && Math.random() < 0.5);
+      if (p.kind === "p1v1") { if (!leaderWhite) ms.reverse(); newGame([ms[0]], [ms[1]], false, true, opts); }
+      else if (leaderWhite) newGame([ms[0], ms[1]], [ms[2], ms[3]], true, true, opts);
+      else newGame([ms[2], ms[3]], [ms[0], ms[1]], true, true, opts);
       break;
     }
     case "queue_duo_solo": {
@@ -333,13 +374,15 @@ function handle(c, m) {
     case "illegal": { const g = c.game; if (!g || g.done) return; finish(g, null, "illegal"); break; }
     case "chat": {
       // seulement entre coequipiers d'un duo
-      const g = c.game; if (!g || !g.duo || !g.chat) return;
+      const g = c.game; if (!g || !g.chat) return;
       const now = Date.now(); c.chatT = c.chatT.filter((x) => now - x < 10000);
       if (c.chatT.length >= 6) return; c.chatT.push(now);
       let text = String(m.text || "").replace(/[\u0000-\u001f]/g, "").slice(0, 120).trim();
       if (!text) return;
       if (BAD.test(text)) text = "***";
-      const mate = mateOf(g, c); wsSend(mate, { t: "chat", from: c.name, text }); wsSend(c, { t: "chat", from: c.name, text });
+      // partie privee : tout le monde (ce sont des amis) ; sinon seulement le coequipier
+      const to = g.priv ? allOf(g) : [mateOf(g, c), c];
+      for (const p of to) wsSend(p, { t: "chat", from: c.name, text });
       break;
     }
     case "suggest": {
@@ -364,8 +407,10 @@ function sendDuoTurn(g) {
 
 function newGame(teamW, teamB, duo, casual = false, opts = {}) {
   // chat : seulement entre amis (groupe ou partie privee), jamais avec des inconnus
-  const chat = duo && (opts.chat !== undefined ? opts.chat : true);
-  const g = { casual, chat, scene: SCENES[Math.floor(Math.random() * SCENES.length)], teams: [teamW, teamB], duo, turn: 0, teamMoves: [0, 0], clock: [TIME, TIME], last: Date.now(), moves: [], claims: [null, null], done: false, claimTimer: null };
+  const priv = !!opts.priv;
+  const chat = priv || (duo && (opts.chat !== undefined ? opts.chat : true));
+  const time = opts.time !== undefined ? opts.time : TIME; // 0 = sans limite
+  const g = { casual, chat, priv, time, scene: opts.scene || SCENES[Math.floor(Math.random() * SCENES.length)], teams: [teamW, teamB], duo, turn: 0, teamMoves: [0, 0], clock: time > 0 ? [time, time] : [-1, -1], last: Date.now(), moves: [], claims: [null, null], done: false, claimTimer: null };
   for (const p of allOf(g)) p.game = g;
   games.add(g);
   for (const p of allOf(g)) {
@@ -374,7 +419,7 @@ function newGame(teamW, teamB, duo, casual = false, opts = {}) {
     wsSend(p, {
       t: "start", mode: duo ? "duo" : (casual ? "online" : "ranked"), color: s === 0 ? "w" : "b", scene: g.scene,
       opp: { name: opp.map((x) => x.name).join(" + "), pts: (duo || casual) ? 0 : profile(opp[0]).pts, rank: (duo || casual) ? "" : tier(profile(opp[0]).pts) },
-      mate: duo ? mateOf(g, p).name : "", chat, ...info(p), clock: g.clock,
+      mate: duo ? mateOf(g, p).name : "", chat, priv, ...info(p), clock: g.clock,
     });
   }
   if (duo) sendDuoTurn(g);
@@ -416,7 +461,7 @@ function matchSoloDuo() {
 }
 
 function tick(g) {
-  if (g.done) return;
+  if (g.done || g.time <= 0) return;
   const now = Date.now();
   if (g.moves.length >= 2) g.clock[g.turn] -= (now - g.last) / 1000;
   g.last = now;
