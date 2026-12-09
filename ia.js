@@ -16,11 +16,37 @@ function norm(s) {
   return String(s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9' -]/g, " ").replace(/['-]/g, " ").replace(/\s+/g, " ").trim();
 }
 function words(s) { return norm(s).split(" ").filter(Boolean); }
-function stem(w) { return w.length > 3 ? w.replace(/(es|s|x)$/, "") : w; }
+// racine d'un mot : chevaux=cheval, chats=chat, mammiferes=mammifere=mammifer
+function stem(w) {
+  if (w.length <= 3) return w;
+  if (/aux$/.test(w) && w.length > 4) w = w.slice(0, -3) + "al";
+  else if (/eaux$/.test(w)) w = w.slice(0, -1);
+  else w = w.replace(/[sx]$/, "");
+  if (w.length > 4) w = w.replace(/e$/, "");
+  return w;
+}
 function keyWords(s) { return words(s).filter((w) => !STOP.has(w) && !NEG_WORDS.has(w) && w.length > 1).map(stem); }
 function isNegative(s) { const n = " " + norm(s) + " "; return / pas /.test(n) || / jamais /.test(n) || / aucun/.test(n) || / (ne|n) [a-z]+ (plus|rien) /.test(n); }
 const QWORDS = /^(qui|quoi|que|quel|quelle|quels|quelles|comment|pourquoi|combien|ou|est ce|c est quoi|cest quoi|dis moi|tu sais|sais tu|connais tu|explique)\b/;
 function isQuestion(s) { return /\?\s*$/.test(String(s).trim()) || QWORDS.test(norm(s)); }
+
+// ---------------------------------------------------------------- comprendre une phrase : SUJET + VERBE + COMPLEMENT
+// "Le chat est un mammifere" -> { s:[chat], v:"etre", o:[mammifere], isa:true }
+// "Les mammiferes ont des poils" -> { s:[mammifere], v:"avoir", o:[poil] }
+const VERBS = { est: "etre", sont: "etre", a: "avoir", ont: "avoir", peut: "pouvoir", peuvent: "pouvoir", mange: "manger", mangent: "manger", vit: "vivre", vivent: "vivre", fait: "faire", font: "faire", aime: "aimer", aiment: "aimer", boit: "boire", boivent: "boire", vole: "voler", volent: "voler", nage: "nager", nagent: "nager", pond: "pondre", pondent: "pondre" };
+const ARTICLES = new Set(["un", "une", "des", "du", "de", "d"]);
+function parse(text) {
+  const ws = words(text);
+  let i = ws.findIndex((w, k) => VERBS[w] && k > 0);
+  if (i < 0) return null;
+  const s = ws.slice(0, i).filter((w) => !STOP.has(w) && !NEG_WORDS.has(w) && w.length > 1).map(stem);
+  const rest = ws.slice(i + 1).filter((w) => !NEG_WORDS.has(w));
+  const isa = VERBS[ws[i]] === "etre" && ARTICLES.has(rest[0]);
+  const o = rest.filter((w) => !STOP.has(w) && w.length > 1).map(stem);
+  if (!s.length || !o.length) return null;
+  return { s, v: VERBS[ws[i]], o, isa };
+}
+const same = (a, b) => a.length === b.length && a.every((w) => b.includes(w));
 
 // ---------------------------------------------------------------- protection
 const BAD = /(fuck|shit|bitch|pute|putain|salope|connard|conasse|encul|nique|ntm|\bpd\b|fdp|\btg\b|batard|nazi|hitler|negro|nigg|bougnoul|youpin|sexe|porno|\bcul\b|\bbite|couille|chatte|suicide|\btuer\b|drogue|cocaine)/i;
@@ -48,6 +74,15 @@ function sim(a, b) {
 function diffWords(a, b) { const sb = new Set(b), sa = new Set(a); return [[...sa].filter((w) => !sb.has(w)), [...sb].filter((w) => !sa.has(w))]; }
 function alive(c) { return !c.hidden; }
 
+// deux phrases "concurrentes" : meme sujet + meme verbe, mais une autre reponse.
+// (pas pour "est un" : le chat est un animal ET un mammifere, les deux sont vrais)
+function rival(text, c) {
+  const a = parse(text), b = c._p !== undefined ? c._p : (c._p = parse(c.text));
+  if (!a || !b || a.isa || b.isa || a.v !== b.v || !same(a.s, b.s) || same(a.o, b.o)) return false;
+  // les complements doivent etre courts et differents (Paris / Lyon, 4 / 6 pattes)
+  return a.o.length <= 3 && b.o.length <= 3;
+}
+
 // reflechir : que disent les autres sur ce sujet ?
 function think(text, me) {
   const k = keyWords(text), neg = isNegative(text);
@@ -64,8 +99,8 @@ function think(text, me) {
       // meme phrase : d'accord si meme sens, contre si l'une dit "pas"
       if (c.neg === neg) { others.forEach((p) => pour.add(p)); same.push(c); }
       else { others.forEach((p) => contre.add(p)); against.push(c); }
-    } else if (mine.length <= 2 && theirs.length <= 2 && mine.length >= 1 && theirs.length >= 1 && !c.neg && !neg) {
-      // presque la meme phrase avec un autre mot (Paris / Lyon) : version concurrente
+    } else if (!c.neg && !neg && rival(text, c)) {
+      // meme sujet, meme verbe, autre reponse (Paris / Lyon) : version concurrente
       others.forEach((p) => contre.add(p)); versions.push(c);
     }
   }
@@ -78,6 +113,28 @@ function think(text, me) {
   };
   const P = pour.size, C = contre.size;
   return { P, C, prob: (P + 1) / (P + C + 2), same, against: group(against), versions: group(versions) };
+}
+
+// deduction : "X est un Y" + "les Y ont Z"  =>  "X a Z"
+// renvoie les chaines de raisonnement trouvees (pour et contre)
+function deduce(text, me) {
+  const f = parse(text); if (!f) return { pour: [], contre: [] };
+  const neg = isNegative(text);
+  const facts = [];
+  for (const c of brain.claims) { if (!alive(c)) continue; const pc = c._p !== undefined ? c._p : (c._p = parse(c.text)); if (pc) facts.push({ c, p: pc, n: c.by.filter((x) => x !== me).length }); }
+  // categories de X (X est un Y), et categories des categories (2 etapes)
+  const cats = [];
+  for (const a of facts) if (a.p.isa && !a.c.neg && a.n && same(a.p.s, f.s)) cats.push({ y: a.p.o, chain: [a] });
+  for (const c1 of cats.slice()) for (const a of facts) if (a.p.isa && !a.c.neg && a.n && same(a.p.s, c1.y) && !same(a.p.o, f.s)) cats.push({ y: a.p.o, chain: c1.chain.concat([a]) });
+  const pour = [], contre = [];
+  for (const cat of cats) {
+    for (const b of facts) {
+      if (!b.n || !same(b.p.s, cat.y) || b.p.v !== f.v || !same(b.p.o, f.o)) continue;
+      const chain = cat.chain.concat([b]);
+      (b.c.neg === neg ? pour : contre).push(chain);
+    }
+  }
+  return { pour, contre };
 }
 
 function remember(text, me) {
@@ -100,8 +157,11 @@ function supporters(c) {
   return set.size;
 }
 
-// repondre a une question avec ce que la majorite a dit
-function answer(q) {
+// repondre a une question
+function answer(q, me) {
+  // question fermee ("est-ce que les chats ont des poils ?") : on raisonne sur la phrase
+  const yesNo = norm(q).replace(/^(est ce que|est ce qu|est ce|tu crois que|c est vrai que|vrai que)\s*/, "");
+  if (yesNo !== norm(q) && parse(yesNo)) return reason(yesNo, me || "", true);
   const k = keyWords(q);
   const seen = new Set(), scored = [];
   for (const c of brain.claims) {
@@ -112,36 +172,76 @@ function answer(q) {
     const key = [...new Set(ck)].sort().join(" ");
     if (cover >= 0.5 && !seen.has(key)) { seen.add(key); scored.push({ c, cover, votes: supporters(c) }); }
   }
-  if (!scored.length) return { ok: true, kind: "question", know: false, text: "Je ne sais pas encore… Personne ne m'en a parlé. Apprends-le-moi en l'écrivant comme une phrase, par exemple : « La Lune tourne autour de la Terre »." };
+  if (!scored.length) return { ok: true, kind: "question", know: false, steps: ["Je cherche tout ce qu'on m'a dit sur " + topics(q) + "…", "Je ne trouve rien du tout…"], text: "Je ne sais pas encore… Personne ne m'en a parlé. Apprends-le-moi en l'écrivant comme une phrase, par exemple : « La Lune tourne autour de la Terre »." };
   scored.sort((a, b) => b.cover - a.cover || b.votes - a.votes);
   const best = scored.filter((x) => x.cover >= scored[0].cover - 0.01).sort((a, b) => b.votes - a.votes);
   const top = best[0];
   const t = think(top.c.text, "");
-  const lines = [nb(top.votes) + " " + (top.votes > 1 ? "m'ont dit" : "m'a dit") + " ça."];
-  for (const alt of best.slice(1, 3)) lines.push(nb(alt.votes) + " " + (alt.votes > 1 ? "disent" : "dit") + " plutôt : « " + quote(alt.c) + " »");
-  if (t.against.length) { const n = t.against.reduce((x, a) => x + a.n, 0); lines.push(nb(n) + " " + (n > 1 ? "disent" : "dit") + " le contraire."); }
+  const steps = ["Je cherche tout ce qu'on m'a dit sur " + topics(q) + "…"];
+  steps.push(nb(top.votes) + " " + (top.votes > 1 ? "m'ont dit" : "m'a dit") + " : « " + quote(top.c) + " ».");
+  for (const alt of best.slice(1, 3)) steps.push("Mais " + nb(alt.votes) + " " + (alt.votes > 1 ? "m'ont" : "m'a") + " dit plutôt : « " + quote(alt.c) + " ».");
+  if (t.against.length) { const n = t.against.reduce((x, a) => x + a.n, 0); steps.push(nb(n) + " " + (n > 1 ? "disent" : "dit") + " le contraire."); }
+  if (best.length > 1) steps.push("La réponse la plus souvent donnée est la première, donc je choisis celle-là.");
   const total = best.reduce((s, x) => s + x.votes, 0);
-  return { ok: true, kind: "question", know: true, text: top.c.text, prob: Math.round(100 * (top.votes + 1) / (total + 2)), lines, id: top.c.id };
+  const prob = Math.round(100 * (top.votes + 1) / (total + 2));
+  return { ok: true, kind: "question", know: true, verdict: prob >= 66 ? "vrai" : "doute", text: (prob >= 66 ? "D'après ce qu'on m'a appris : " : "Je crois que… ") + top.c.text, prob, steps, id: top.c.id };
 }
 
 // ---------------------------------------------------------------- message (le seul point d'entree du chat)
+function topics(text) { return [...new Set(words(text).filter((w) => !STOP.has(w) && !NEG_WORDS.has(w) && !VERBS[w] && w.length > 1))].slice(0, 4).map((w) => "« " + w + " »").join(", "); }
+function chainText(chain) { return chain.map((x) => "« " + quote(x.c) + " » (" + nb(x.n) + ")").join(", et "); }
+
 function message(raw, ip) {
   const c = clean(raw, 220); if (!c.ok) return { ok: false, e: c.e };
   const me = personKey(ip);
-  if (isQuestion(c.t)) return answer(c.t);
-  if (keyWords(c.t).length < 2) return { ok: true, kind: "trop_court", text: "Hmm, c'est un peu court… Dis-moi une vraie phrase, par exemple « Les chats ont quatre pattes »." };
-  const t = think(c.t, me);
-  const claim = remember(c.t, me);
-  const lines = [];
-  if (t.P) lines.push(nb(t.P) + " " + (t.P > 1 ? "m'ont" : "m'a") + " déjà dit la même chose.");
-  for (const v of t.versions.slice(0, 2)) lines.push(nb(v.n) + " " + (v.n > 1 ? "disent" : "dit") + " plutôt : « " + quote(v) + " »");
-  for (const a of t.against.slice(0, 2)) lines.push(nb(a.n) + " " + (a.n > 1 ? "disent" : "dit") + " le contraire : « " + quote(a) + " »");
-  let verdict, text;
-  if (t.P + t.C === 0) { verdict = "inconnu"; text = "Je ne savais pas ça ! Personne ne m'en a encore parlé. Je le retiens, et je verrai si d'autres personnes disent pareil."; }
-  else if (t.prob >= 0.66) { verdict = "vrai"; text = "Je pense que c'est VRAI."; }
-  else if (t.prob <= 0.34) { verdict = "faux"; text = "Je pense que c'est FAUX."; }
-  else { verdict = "doute"; text = "Je ne suis pas sûre… les gens ne sont pas d'accord entre eux."; }
-  return { ok: true, kind: "affirmation", verdict, prob: Math.round(t.prob * 100), text, lines, id: claim.id };
+  if (isQuestion(c.t)) return answer(c.t, me);
+  if (keyWords(c.t).length < 2) return { ok: true, kind: "trop_court", steps: [], text: "Hmm, c'est un peu court… Dis-moi une vraie phrase, par exemple « Les chats ont quatre pattes »." };
+  const r = reason(c.t, me);
+  remember(c.t, me);
+  return r;
+}
+
+// le coeur : reflechir a une phrase et dire ce qu'on en pense
+function reason(text, me, asQuestion) {
+  const steps = [];
+  steps.push("Je cherche tout ce qu'on m'a dit sur " + topics(text) + "…");
+  const t = think(text, me);
+  const d = deduce(text, me);
+  let P = t.P, C = t.C;
+  if (t.P) steps.push(nb(t.P) + " " + (t.P > 1 ? "m'ont" : "m'a") + " déjà dit exactement ça.");
+  for (const v of t.versions.slice(0, 2)) steps.push("Mais " + nb(v.n) + " " + (v.n > 1 ? "m'ont" : "m'a") + " dit autre chose : « " + quote(v) + " ».");
+  for (const a of t.against.slice(0, 2)) steps.push(nb(a.n) + " " + (a.n > 1 ? "m'ont" : "m'a") + " dit le contraire : « " + quote(a) + " ».");
+  if (!t.P && !t.C) steps.push("Personne ne m'en a parlé directement…");
+  // deduction (compte moitie : c'est moins sur que si on me l'avait dit)
+  let deduit = 0;
+  for (const ch of d.pour.slice(0, 2)) {
+    steps.push("Mais attends… on m'a dit " + chainText(ch) + ".");
+    steps.push("Donc, logiquement, ça devrait être vrai !");
+    deduit += 0.5 * Math.min(...ch.map((x) => x.n));
+  }
+  for (const ch of d.contre.slice(0, 2)) {
+    steps.push("Hmm… on m'a aussi dit " + chainText(ch) + ".");
+    steps.push("Ça voudrait dire que c'est plutôt faux…");
+    C += 0.5 * Math.min(...ch.map((x) => x.n));
+  }
+  P += deduit;
+  const prob = (P + 1) / (P + C + 2);
+  let verdict, text2;
+  if (P + C === 0) {
+    verdict = "inconnu";
+    text2 = asQuestion ? "Je ne sais pas encore… Personne ne m'en a parlé. Apprends-le-moi en l'écrivant comme une phrase !" : "Je ne sais pas encore si c'est vrai. Je le retiens, et je vérifierai avec ce que les autres me diront 🤔";
+  } else if (prob >= 0.66 || (C === 0 && P > 0)) {
+    verdict = "vrai";
+    text2 = deduit && !t.P ? "Je pense que c'est vrai — personne ne me l'a dit, je l'ai déduit toute seule ! 💡" : (prob >= 0.75 ? "Oui, je pense que c'est vrai." : "Je pense que c'est vrai, mais on m'en a encore peu parlé.");
+  } else if (prob <= 0.34 || (P === 0 && C > 0)) {
+    verdict = "faux";
+    text2 = t.versions.length ? "Non, je pense que c'est faux. Pour moi, c'est plutôt : « " + quote(t.versions[0]) + " »." : "Non, je pense que c'est faux.";
+  } else {
+    verdict = "doute";
+    text2 = "Hmm… je ne suis pas sûre. Les gens ne sont pas d'accord entre eux, il me faudrait plus d'avis.";
+  }
+  if (P + C > 0) steps.push(P + C < 2 ? "C'est encore peu d'avis, donc je reste prudente." : "En tout, j'ai " + Math.round(P * 10) / 10 + " avis pour et " + Math.round(C * 10) / 10 + " contre.");
+  return { ok: true, kind: asQuestion ? "question" : "affirmation", verdict, prob: Math.round(prob * 100), text: text2, steps };
 }
 
 function stats() { return { ok: true, claims: brain.claims.filter(alive).length, people: brain.people.length, born: brain.born }; }
@@ -155,7 +255,7 @@ let saver = null;
 function setSaver(fn) { saver = fn; }
 let saveT = null;
 function save() { clearTimeout(saveT); saveT = setTimeout(() => { if (saver) saver(exportBrain()); }, 1500); }
-function exportBrain() { return { ...brain, claims: brain.claims.map(({ _k, ...c }) => c) }; }
+function exportBrain() { return { ...brain, claims: brain.claims.map(({ _k, _p, ...c }) => c) }; }
 function load(data) { brain = data && data.v === 2 ? { ...emptyBrain(), ...data } : emptyBrain(); }
 
 // ---------------------------------------------------------------- limites par IP
